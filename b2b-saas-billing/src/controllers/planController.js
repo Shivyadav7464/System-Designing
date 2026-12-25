@@ -1,51 +1,95 @@
 
-const pool = require("../config/db");
+const primaryPool = require("../config/primaryDB");
+const replicaPool = require("../config/secondaryDB");
 const { redisClient } = require("../config/redis");
+
+// ========================================
+// GET PLANS - READ FROM REDIS / REPLICA
+// ========================================
 
 async function getPlans(req, res) {
     try {
-        const bypassCache = req.query.cache === "false"
-        // 1. Redis cache check karo
+        const bypassCache = req.query.cache === "false";
+        let plans;
+        let source;
+
+        // 1. Check Redis Cache
         if (redisClient.isReady && !bypassCache) {
-            const cachedPlans = await redisClient.get("billflow:plans");
+            try {
+                const cachedPlans = await redisClient.get("billflow:plans");
 
-            // 2. Cache hit: MySQL query ki zaroorat nahi
-            if (cachedPlans) {
-                console.log("Plans Cache HIT");
+                if (cachedPlans) {
+                    console.log("Plans Cache HIT");
 
-                const plans = JSON.parse(cachedPlans);
+                    plans = JSON.parse(cachedPlans);
 
-                return res.status(200).json({
-                    success: true,
-                    count: plans.length,
-                    data: plans,
-                    source: "redis-cache"
-                });
+                    return res.status(200).json({
+                        success: true,
+                        count: plans.length,
+                        data: plans,
+                        source: "redis-cache"
+                    });
+                }
+            } catch (cacheError) {
+                console.log("Redis read failed:", cacheError.message);
             }
         }
 
+        // 2. Cache MISS - Read from Replica
         console.log("Plans Cache MISS");
 
-        // 3. Cache miss: MySQL se data fetch karo
-        const [plans] = await pool.execute(
-            "SELECT id, name, price, billing_cycle FROM plans ORDER BY id ASC"
-        );
-
-        // 4. Redis mein 60 seconds ke liye cache karo
-        if (redisClient.isReady && !bypassCache) {
-            await redisClient.set(
-                "billflow:plans",
-                JSON.stringify(plans),
-                { EX: 60 }
+        try {
+            const [rows] = await replicaPool.execute(
+                `SELECT id, name, price, billing_cycle
+                 FROM plans
+                 ORDER BY id ASC`
             );
+
+            plans = rows;
+            source = "mysql-replica";
+
+            console.log("Plans fetched from Replica DB");
+
+        } catch (replicaError) {
+
+            // 3. Replica Failed - Fallback to Primary
+            console.log("Replica failed:", replicaError.message);
+            console.log("Reading from Primary DB...");
+
+            const [rows] = await primaryPool.execute(
+                `SELECT id, name, price, billing_cycle
+                 FROM plans
+                 ORDER BY id ASC`
+            );
+
+            plans = rows;
+            source = "mysql-primary-fallback";
         }
 
+        // 4. Store result in Redis Cache
+        if (redisClient.isReady && !bypassCache) {
+            try {
+                await redisClient.set(
+                    "billflow:plans",
+                    JSON.stringify(plans),
+                    { EX: 60 }
+                );
+
+                console.log("Plans stored in Redis Cache");
+
+            } catch (cacheError) {
+                console.log("Redis write failed:", cacheError.message);
+            }
+        }
+
+        // 5. Send Response
         return res.status(200).json({
             success: true,
             count: plans.length,
             data: plans,
-            source: "mysql"
+            source: source
         });
+
     } catch (error) {
         console.error("Get plans error:", error.message);
 
@@ -57,12 +101,15 @@ async function getPlans(req, res) {
 }
 
 
+// ========================================
+// CREATE PLAN - WRITE TO PRIMARY
+// ========================================
 
 async function createPlan(req, res) {
     try {
         const { name, price, billing_cycle } = req.body;
 
-        // 1. Basic validation
+        // Validation
         if (!name || price == null || !billing_cycle) {
             return res.status(400).json({
                 success: false,
@@ -70,23 +117,30 @@ async function createPlan(req, res) {
             });
         }
 
-        if (Number(price) < 0 || !Number.isFinite(Number(price))) {
+        if (!Number.isFinite(Number(price)) || Number(price) < 0) {
             return res.status(400).json({
                 success: false,
                 message: "Price must be a valid non-negative number"
             });
         }
 
-        // 2. MySQL mein naya plan insert karo
-        const [result] = await pool.execute(
-            "INSERT INTO plans (name, price, billing_cycle) VALUES (?, ?, ?)",
+        // INSERT into Primary DB
+        const [result] = await primaryPool.execute(
+            `INSERT INTO plans (name, price, billing_cycle)
+             VALUES (?, ?, ?)`,
             [name, Number(price), billing_cycle]
         );
 
-        // 3. Plan insert hone ke baad old Redis cache delete karo
+        console.log("Plan created in Primary DB");
+
+        // Invalidate Redis Cache
         if (redisClient.isReady) {
-            await redisClient.del("billflow:plans");
-            console.log("Plans cache invalidated");
+            try {
+                await redisClient.del("billflow:plans");
+                console.log("Plans cache invalidated");
+            } catch (cacheError) {
+                console.log("Redis invalidation failed:", cacheError.message);
+            }
         }
 
         return res.status(201).json({
@@ -102,7 +156,7 @@ async function createPlan(req, res) {
 
     } catch (error) {
         console.error("Create plan error:", error.message);
-          
+
         return res.status(500).json({
             success: false,
             message: "Failed to create plan"
@@ -110,15 +164,17 @@ async function createPlan(req, res) {
     }
 }
 
-  // Update plan
 
-  
+// ========================================
+// UPDATE PLAN - WRITE TO PRIMARY
+// ========================================
+
 async function updatePlan(req, res) {
     try {
         const { id } = req.params;
         const { name, price, billing_cycle } = req.body;
 
-        // 1. Basic validation
+        // Validation
         if (!name || price == null || !billing_cycle) {
             return res.status(400).json({
                 success: false,
@@ -133,15 +189,14 @@ async function updatePlan(req, res) {
             });
         }
 
-        // 2. MySQL mein plan update karo
-        const [result] = await pool.execute(
+        // UPDATE Primary DB
+        const [result] = await primaryPool.execute(
             `UPDATE plans
              SET name = ?, price = ?, billing_cycle = ?
              WHERE id = ?`,
             [name, Number(price), billing_cycle, id]
         );
 
-        // 3. Check karo plan exist karta tha ya nahi
         if (result.affectedRows === 0) {
             return res.status(404).json({
                 success: false,
@@ -149,10 +204,16 @@ async function updatePlan(req, res) {
             });
         }
 
-        // 4. Old Redis cache delete karo
+        console.log("Plan updated in Primary DB");
+
+        // Invalidate Redis Cache
         if (redisClient.isReady) {
-            await redisClient.del("billflow:plans");
-            console.log("Plans cache invalidated after update");
+            try {
+                await redisClient.del("billflow:plans");
+                console.log("Plans cache invalidated after update");
+            } catch (cacheError) {
+                console.log("Redis invalidation failed:", cacheError.message);
+            }
         }
 
         return res.status(200).json({
@@ -177,4 +238,12 @@ async function updatePlan(req, res) {
 }
 
 
-module.exports = { getPlans, createPlan, updatePlan };
+// ========================================
+// EXPORT CONTROLLERS
+// ========================================
+
+module.exports = {
+    getPlans,
+    createPlan,
+    updatePlan
+};
